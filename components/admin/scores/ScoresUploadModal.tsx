@@ -3,9 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { FileUp, Loader2, X } from "lucide-react";
 import { ScoresTabBar } from "@/components/admin/scores/ScoresTabBar";
-import { getExpectedCsvHeaders } from "@/lib/admin/scores/csv";
+import {
+  getExpectedCsvHeaders,
+  parseScoreCsv,
+} from "@/lib/admin/scores/csv";
 import type { ScoreDataset, ScoreUploadResult } from "@/lib/admin/scores/types";
-import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
 
 type ScoresUploadModalProps = {
@@ -15,13 +17,7 @@ type ScoresUploadModalProps = {
   onUploaded: (result: ScoreUploadResult) => void;
 };
 
-type UploadSignResponse = {
-  bucket: string;
-  path: string;
-  token: string;
-  signedUrl: string;
-  error?: string;
-};
+const CLIENT_CHUNK_SIZE = 400;
 
 async function readApiJson<T extends { error?: string }>(
   response: Response,
@@ -37,7 +33,7 @@ async function readApiJson<T extends { error?: string }>(
       /payload too large/i.test(text)
     ) {
       throw new Error(
-        "This CSV is too large to upload through the server. Refresh and try again — large files now upload directly to storage.",
+        "Upload chunk was too large for the server. Try again with a smaller file or contact support.",
       );
     }
 
@@ -60,6 +56,7 @@ export function ScoresUploadModal({
   const [dataset, setDataset] = useState<ScoreDataset>(initialDataset);
   const [file, setFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -67,6 +64,7 @@ export function ScoresUploadModal({
     setDataset(initialDataset);
     setFile(null);
     setError(null);
+    setProgress(null);
   }, [initialDataset, open]);
 
   if (!open) return null;
@@ -86,49 +84,76 @@ export function ScoresUploadModal({
 
     setUploading(true);
     setError(null);
+    setProgress("Parsing CSV…");
 
     try {
-      const signResponse = await fetch("/api/admin/scores/upload/sign", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fileName: file.name }),
-      });
-      const signBody = await readApiJson<UploadSignResponse>(signResponse);
+      const csvText = await file.text();
+      const { rows, schoolYears } = parseScoreCsv(dataset, csvText);
 
-      if (!signResponse.ok) {
-        throw new Error(signBody.error ?? "Failed to prepare upload.");
+      if (rows.length === 0) {
+        throw new Error("CSV file contains no data rows.");
       }
 
-      const supabase = createClient();
-      const { error: storageError } = await supabase.storage
-        .from(signBody.bucket)
-        .uploadToSignedUrl(signBody.path, signBody.token, file, {
-          contentType: file.type || "text/csv",
-        });
+      setProgress("Preparing replace…");
 
-      if (storageError) {
-        throw new Error(storageError.message);
-      }
-
-      const response = await fetch("/api/admin/scores/upload", {
+      const beginResponse = await fetch("/api/admin/scores/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          action: "begin",
           dataset,
           fileName: file.name,
-          storagePath: signBody.path,
+          schoolYears,
+          rowCount: rows.length,
         }),
       });
 
-      const body = await readApiJson<ScoreUploadResult & { error?: string }>(
-        response,
+      const beginBody = await readApiJson<ScoreUploadResult & { error?: string }>(
+        beginResponse,
       );
 
-      if (!response.ok) {
-        throw new Error(body.error ?? "Upload failed.");
+      if (!beginResponse.ok) {
+        throw new Error(beginBody.error ?? "Failed to start upload.");
       }
 
-      onUploaded(body);
+      let insertedCount = 0;
+      const totalChunks = Math.ceil(rows.length / CLIENT_CHUNK_SIZE);
+
+      for (let index = 0; index < rows.length; index += CLIENT_CHUNK_SIZE) {
+        const chunkIndex = Math.floor(index / CLIENT_CHUNK_SIZE) + 1;
+        setProgress(`Uploading rows ${chunkIndex}/${totalChunks}…`);
+
+        const chunk = rows.slice(index, index + CLIENT_CHUNK_SIZE);
+        const chunkResponse = await fetch("/api/admin/scores/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "chunk",
+            dataset,
+            batchId: beginBody.batch.id,
+            rows: chunk,
+          }),
+        });
+
+        const chunkBody = await readApiJson<{
+          insertedCount?: number;
+          error?: string;
+        }>(chunkResponse);
+
+        if (!chunkResponse.ok) {
+          throw new Error(
+            chunkBody.error ??
+              `Failed while uploading chunk ${chunkIndex} of ${totalChunks}.`,
+          );
+        }
+
+        insertedCount += chunkBody.insertedCount ?? chunk.length;
+      }
+
+      onUploaded({
+        ...beginBody,
+        insertedCount,
+      });
       setFile(null);
       onClose();
     } catch (uploadError) {
@@ -137,6 +162,7 @@ export function ScoresUploadModal({
       );
     } finally {
       setUploading(false);
+      setProgress(null);
     }
   };
 
@@ -190,7 +216,7 @@ export function ScoresUploadModal({
               {file ? file.name : "Drop a CSV file here or browse"}
             </p>
             <p className="mt-1 text-xs text-body-muted">
-              Large files upload directly to storage, then import into the score tables.
+              Large files are parsed in the browser and uploaded in small chunks.
             </p>
             <button
               type="button"
@@ -216,6 +242,12 @@ export function ScoresUploadModal({
             <p className="font-medium text-navy-800">Expected columns</p>
             <p className="mt-1 break-all font-mono leading-relaxed">{expectedHeaders}</p>
           </div>
+
+          {progress ? (
+            <p className="rounded-[10px] bg-navy-800/5 px-4 py-3 text-sm text-navy-800">
+              {progress}
+            </p>
+          ) : null}
 
           {error ? (
             <p className="rounded-[10px] bg-red-500/10 px-4 py-3 text-sm text-red-700">

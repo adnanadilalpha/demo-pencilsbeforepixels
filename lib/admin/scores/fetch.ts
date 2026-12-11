@@ -273,25 +273,24 @@ export async function fetchScoresList(
   };
 }
 
-export async function uploadScoreCsv(options: {
+export async function beginScoreUpload(options: {
   dataset: ScoreListFilters["dataset"];
   fileName: string;
-  csvText: string;
+  schoolYears: string[];
+  rowCount: number;
   uploadedBy: string;
 }): Promise<{
   batch: ScoreUploadBatch;
-  insertedCount: number;
   replacedCount: number;
   schoolYears: string[];
 }> {
-  const { parseScoreCsv } = await import("@/lib/admin/scores/csv");
-  const meta = getScoreDatasetMeta(options.dataset);
-  const supabase = createAdminClient();
-  const { rows, schoolYears } = parseScoreCsv(options.dataset, options.csvText);
-
-  if (rows.length === 0) {
+  if (options.rowCount <= 0) {
     throw new Error("CSV file contains no data rows.");
   }
+
+  const meta = getScoreDatasetMeta(options.dataset);
+  const supabase = createAdminClient();
+  const schoolYears = [...new Set(options.schoolYears.map(String).filter(Boolean))].sort();
 
   let replacedCount = 0;
 
@@ -318,7 +317,7 @@ export async function uploadScoreCsv(options: {
       dataset: options.dataset,
       file_name: options.fileName,
       school_years: schoolYears,
-      row_count: rows.length,
+      row_count: options.rowCount,
       replaced_count: replacedCount,
       uploaded_by: options.uploadedBy,
     })
@@ -329,22 +328,86 @@ export async function uploadScoreCsv(options: {
     throw new Error(batchError?.message ?? "Failed to create upload batch.");
   }
 
-  const batchId = String(batchRow.id);
-
-  for (let index = 0; index < rows.length; index += INSERT_CHUNK_SIZE) {
-    const chunk = rows.slice(index, index + INSERT_CHUNK_SIZE).map((row) => ({
-      ...row,
-      upload_batch_id: batchId,
-    }));
-
-    const { error: insertError } = await supabase.from(meta.table).insert(chunk);
-    if (insertError) throw new Error(insertError.message);
-  }
-
   return {
     batch: mapBatch(batchRow as Record<string, unknown>),
-    insertedCount: rows.length,
     replacedCount,
     schoolYears,
   };
 }
+
+export async function insertScoreUploadChunk(options: {
+  dataset: ScoreListFilters["dataset"];
+  batchId: string;
+  rows: Record<string, unknown>[];
+}): Promise<number> {
+  if (!options.rows.length) return 0;
+  if (options.rows.length > INSERT_CHUNK_SIZE) {
+    throw new Error(`Chunk too large. Max ${INSERT_CHUNK_SIZE} rows per request.`);
+  }
+
+  const meta = getScoreDatasetMeta(options.dataset);
+  const supabase = createAdminClient();
+
+  const { data: batchRow, error: batchError } = await supabase
+    .from("score_upload_batches")
+    .select("id, dataset")
+    .eq("id", options.batchId)
+    .maybeSingle();
+
+  if (batchError) throw new Error(batchError.message);
+  if (!batchRow) throw new Error("Upload batch not found.");
+  if (String(batchRow.dataset) !== options.dataset) {
+    throw new Error("Upload batch dataset mismatch.");
+  }
+
+  const chunk = options.rows.map((row) => ({
+    ...row,
+    upload_batch_id: options.batchId,
+  }));
+
+  const { error: insertError } = await supabase.from(meta.table).insert(chunk);
+  if (insertError) throw new Error(insertError.message);
+
+  return chunk.length;
+}
+
+export async function uploadScoreCsv(options: {
+  dataset: ScoreListFilters["dataset"];
+  fileName: string;
+  csvText: string;
+  uploadedBy: string;
+}): Promise<{
+  batch: ScoreUploadBatch;
+  insertedCount: number;
+  replacedCount: number;
+  schoolYears: string[];
+}> {
+  const { parseScoreCsv } = await import("@/lib/admin/scores/csv");
+  const { rows, schoolYears } = parseScoreCsv(options.dataset, options.csvText);
+
+  const started = await beginScoreUpload({
+    dataset: options.dataset,
+    fileName: options.fileName,
+    schoolYears,
+    rowCount: rows.length,
+    uploadedBy: options.uploadedBy,
+  });
+
+  let insertedCount = 0;
+  for (let index = 0; index < rows.length; index += INSERT_CHUNK_SIZE) {
+    insertedCount += await insertScoreUploadChunk({
+      dataset: options.dataset,
+      batchId: started.batch.id,
+      rows: rows.slice(index, index + INSERT_CHUNK_SIZE),
+    });
+  }
+
+  return {
+    batch: started.batch,
+    insertedCount,
+    replacedCount: started.replacedCount,
+    schoolYears: started.schoolYears,
+  };
+}
+
+export { INSERT_CHUNK_SIZE as SCORE_UPLOAD_CHUNK_SIZE };

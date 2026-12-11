@@ -1,7 +1,10 @@
 import { NextResponse } from "next/server";
-import { uploadScoreCsv } from "@/lib/admin/scores/fetch";
-import { parseScoreDataset } from "@/lib/admin/scores/types";
-import { readAndRemoveScoreCsv } from "@/lib/admin/scores/upload-storage";
+import {
+  beginScoreUpload,
+  insertScoreUploadChunk,
+  SCORE_UPLOAD_CHUNK_SIZE,
+} from "@/lib/admin/scores/fetch";
+import { parseScoreDataset, type ScoreUploadResult } from "@/lib/admin/scores/types";
 import { createClient } from "@/lib/supabase/server";
 
 export const maxDuration = 300;
@@ -23,38 +26,80 @@ export async function POST(request: Request) {
 
   try {
     const body = (await request.json()) as {
+      action?: "begin" | "chunk";
       dataset?: string;
       fileName?: string;
-      storagePath?: string;
+      schoolYears?: string[];
+      rowCount?: number;
+      batchId?: string;
+      rows?: Record<string, unknown>[];
     };
 
     const dataset = parseScoreDataset(body.dataset);
-    const fileName = body.fileName?.trim() ?? "";
-    const storagePath = body.storagePath?.trim() ?? "";
+    const action = body.action ?? "begin";
 
-    if (!fileName.toLowerCase().endsWith(".csv")) {
-      return NextResponse.json(
-        { error: "Upload must be a .csv file." },
-        { status: 400 },
-      );
+    if (action === "begin") {
+      const fileName = body.fileName?.trim() ?? "";
+      if (!fileName.toLowerCase().endsWith(".csv")) {
+        return NextResponse.json(
+          { error: "Upload must be a .csv file." },
+          { status: 400 },
+        );
+      }
+
+      const started = await beginScoreUpload({
+        dataset,
+        fileName,
+        schoolYears: Array.isArray(body.schoolYears) ? body.schoolYears : [],
+        rowCount: Number(body.rowCount ?? 0),
+        uploadedBy: user.id,
+      });
+
+      const result: ScoreUploadResult = {
+        batch: started.batch,
+        insertedCount: 0,
+        replacedCount: started.replacedCount,
+        schoolYears: started.schoolYears,
+      };
+
+      return NextResponse.json(result);
     }
 
-    if (!storagePath) {
-      return NextResponse.json(
-        { error: "Uploaded CSV path is required." },
-        { status: 400 },
-      );
+    if (action === "chunk") {
+      const batchId = body.batchId?.trim() ?? "";
+      if (!batchId) {
+        return NextResponse.json(
+          { error: "Upload batch id is required." },
+          { status: 400 },
+        );
+      }
+
+      if (!Array.isArray(body.rows) || body.rows.length === 0) {
+        return NextResponse.json(
+          { error: "Chunk rows are required." },
+          { status: 400 },
+        );
+      }
+
+      if (body.rows.length > SCORE_UPLOAD_CHUNK_SIZE) {
+        return NextResponse.json(
+          {
+            error: `Chunk too large. Max ${SCORE_UPLOAD_CHUNK_SIZE} rows per request.`,
+          },
+          { status: 400 },
+        );
+      }
+
+      const insertedCount = await insertScoreUploadChunk({
+        dataset,
+        batchId,
+        rows: body.rows,
+      });
+
+      return NextResponse.json({ insertedCount });
     }
 
-    const csvText = await readAndRemoveScoreCsv(storagePath);
-    const result = await uploadScoreCsv({
-      dataset,
-      fileName,
-      csvText,
-      uploadedBy: user.id,
-    });
-
-    return NextResponse.json(result);
+    return NextResponse.json({ error: "Unknown upload action." }, { status: 400 });
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Failed to upload scores.";
