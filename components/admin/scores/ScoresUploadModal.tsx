@@ -17,7 +17,8 @@ type ScoresUploadModalProps = {
   onUploaded: (result: ScoreUploadResult) => void;
 };
 
-const CLIENT_CHUNK_SIZE = 400;
+const CLIENT_CHUNK_SIZE = 2000;
+const UPLOAD_CONCURRENCY = 6;
 
 async function readApiJson<T extends { error?: string }>(
   response: Response,
@@ -44,6 +45,34 @@ async function readApiJson<T extends { error?: string }>(
         : `Upload failed (${response.status}).`,
     );
   }
+}
+
+async function mapPool<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+  onProgress?: (completed: number, total: number) => void,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  let completed = 0;
+
+  async function runWorker() {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await worker(items[index], index);
+      completed += 1;
+      onProgress?.(completed, items.length);
+    }
+  }
+
+  const pool = Array.from(
+    { length: Math.min(concurrency, items.length) },
+    () => runWorker(),
+  );
+  await Promise.all(pool);
+  return results;
 }
 
 export function ScoresUploadModal({
@@ -116,39 +145,48 @@ export function ScoresUploadModal({
         throw new Error(beginBody.error ?? "Failed to start upload.");
       }
 
-      let insertedCount = 0;
-      const totalChunks = Math.ceil(rows.length / CLIENT_CHUNK_SIZE);
-
+      const chunks: Record<string, unknown>[][] = [];
       for (let index = 0; index < rows.length; index += CLIENT_CHUNK_SIZE) {
-        const chunkIndex = Math.floor(index / CLIENT_CHUNK_SIZE) + 1;
-        setProgress(`Uploading rows ${chunkIndex}/${totalChunks}…`);
-
-        const chunk = rows.slice(index, index + CLIENT_CHUNK_SIZE);
-        const chunkResponse = await fetch("/api/admin/scores/upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "chunk",
-            dataset,
-            batchId: beginBody.batch.id,
-            rows: chunk,
-          }),
-        });
-
-        const chunkBody = await readApiJson<{
-          insertedCount?: number;
-          error?: string;
-        }>(chunkResponse);
-
-        if (!chunkResponse.ok) {
-          throw new Error(
-            chunkBody.error ??
-              `Failed while uploading chunk ${chunkIndex} of ${totalChunks}.`,
-          );
-        }
-
-        insertedCount += chunkBody.insertedCount ?? chunk.length;
+        chunks.push(rows.slice(index, index + CLIENT_CHUNK_SIZE));
       }
+
+      setProgress(`Uploading 0/${chunks.length} batches…`);
+
+      const chunkCounts = await mapPool(
+        chunks,
+        UPLOAD_CONCURRENCY,
+        async (chunk, chunkIndex) => {
+          const chunkResponse = await fetch("/api/admin/scores/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "chunk",
+              dataset,
+              batchId: beginBody.batch.id,
+              rows: chunk,
+            }),
+          });
+
+          const chunkBody = await readApiJson<{
+            insertedCount?: number;
+            error?: string;
+          }>(chunkResponse);
+
+          if (!chunkResponse.ok) {
+            throw new Error(
+              chunkBody.error ??
+                `Failed while uploading batch ${chunkIndex + 1} of ${chunks.length}.`,
+            );
+          }
+
+          return chunkBody.insertedCount ?? chunk.length;
+        },
+        (completed, total) => {
+          setProgress(`Uploading ${completed}/${total} batches…`);
+        },
+      );
+
+      const insertedCount = chunkCounts.reduce((sum, count) => sum + count, 0);
 
       onUploaded({
         ...beginBody,
@@ -216,7 +254,7 @@ export function ScoresUploadModal({
               {file ? file.name : "Drop a CSV file here or browse"}
             </p>
             <p className="mt-1 text-xs text-body-muted">
-              Large files are parsed in the browser and uploaded in small chunks.
+              Large files are parsed in the browser and uploaded in parallel batches.
             </p>
             <button
               type="button"

@@ -10,7 +10,8 @@ import {
 } from "@/lib/admin/scores/types";
 import { createAdminClient } from "@/lib/supabase/admin";
 
-const INSERT_CHUNK_SIZE = 750;
+/** Keep each API payload comfortably under Vercel's ~4.5MB body limit. */
+const INSERT_CHUNK_SIZE = 2000;
 
 function mapBatch(row: Record<string, unknown>): ScoreUploadBatch {
   return {

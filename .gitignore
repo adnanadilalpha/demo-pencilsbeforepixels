@@ -69,3 +69,4 @@ next-env.d.ts
 
 # local design reference (not part of the app)
 PBP.pdf
+.env*
