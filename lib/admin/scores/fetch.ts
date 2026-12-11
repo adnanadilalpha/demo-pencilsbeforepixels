@@ -295,12 +295,18 @@ export async function beginScoreUpload(options: {
   let replacedCount = 0;
 
   if (schoolYears.length > 0) {
+    // Score tables have no surrogate `id` column — count with `*`.
     const { count, error: countError } = await supabase
       .from(meta.table)
-      .select("id", { count: "exact", head: true })
+      .select("*", { count: "exact", head: true })
       .in("school_year", schoolYears);
 
-    if (countError) throw new Error(countError.message);
+    if (countError) {
+      throw new Error(
+        countError.message ||
+          `Failed to count existing ${meta.table} rows for replacement.`,
+      );
+    }
     replacedCount = count ?? 0;
 
     const { error: deleteError } = await supabase
