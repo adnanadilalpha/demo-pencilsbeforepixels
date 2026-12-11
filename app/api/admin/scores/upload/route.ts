@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { uploadScoreCsv } from "@/lib/admin/scores/fetch";
 import { parseScoreDataset } from "@/lib/admin/scores/types";
+import { readAndRemoveScoreCsv } from "@/lib/admin/scores/upload-storage";
 import { createClient } from "@/lib/supabase/server";
 
 export const maxDuration = 300;
@@ -21,25 +22,34 @@ export async function POST(request: Request) {
   }
 
   try {
-    const formData = await request.formData();
-    const dataset = parseScoreDataset(String(formData.get("dataset") ?? ""));
-    const file = formData.get("file");
+    const body = (await request.json()) as {
+      dataset?: string;
+      fileName?: string;
+      storagePath?: string;
+    };
 
-    if (!(file instanceof File)) {
-      return NextResponse.json({ error: "CSV file is required." }, { status: 400 });
-    }
+    const dataset = parseScoreDataset(body.dataset);
+    const fileName = body.fileName?.trim() ?? "";
+    const storagePath = body.storagePath?.trim() ?? "";
 
-    if (!file.name.toLowerCase().endsWith(".csv")) {
+    if (!fileName.toLowerCase().endsWith(".csv")) {
       return NextResponse.json(
         { error: "Upload must be a .csv file." },
         { status: 400 },
       );
     }
 
-    const csvText = await file.text();
+    if (!storagePath) {
+      return NextResponse.json(
+        { error: "Uploaded CSV path is required." },
+        { status: 400 },
+      );
+    }
+
+    const csvText = await readAndRemoveScoreCsv(storagePath);
     const result = await uploadScoreCsv({
       dataset,
-      fileName: file.name,
+      fileName,
       csvText,
       uploadedBy: user.id,
     });

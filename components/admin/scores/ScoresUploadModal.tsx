@@ -5,6 +5,7 @@ import { FileUp, Loader2, X } from "lucide-react";
 import { ScoresTabBar } from "@/components/admin/scores/ScoresTabBar";
 import { getExpectedCsvHeaders } from "@/lib/admin/scores/csv";
 import type { ScoreDataset, ScoreUploadResult } from "@/lib/admin/scores/types";
+import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
 
 type ScoresUploadModalProps = {
@@ -13,6 +14,41 @@ type ScoresUploadModalProps = {
   onClose: () => void;
   onUploaded: (result: ScoreUploadResult) => void;
 };
+
+type UploadSignResponse = {
+  bucket: string;
+  path: string;
+  token: string;
+  signedUrl: string;
+  error?: string;
+};
+
+async function readApiJson<T extends { error?: string }>(
+  response: Response,
+): Promise<T> {
+  const text = await response.text();
+
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    if (
+      response.status === 413 ||
+      /request entity too large/i.test(text) ||
+      /payload too large/i.test(text)
+    ) {
+      throw new Error(
+        "This CSV is too large to upload through the server. Refresh and try again — large files now upload directly to storage.",
+      );
+    }
+
+    const snippet = text.replace(/\s+/g, " ").trim().slice(0, 160);
+    throw new Error(
+      snippet
+        ? `Upload failed (${response.status}): ${snippet}`
+        : `Upload failed (${response.status}).`,
+    );
+  }
+}
 
 export function ScoresUploadModal({
   open,
@@ -43,22 +79,50 @@ export function ScoresUploadModal({
       return;
     }
 
+    if (!file.name.toLowerCase().endsWith(".csv")) {
+      setError("Upload must be a .csv file.");
+      return;
+    }
+
     setUploading(true);
     setError(null);
 
     try {
-      const formData = new FormData();
-      formData.set("dataset", dataset);
-      formData.set("file", file);
+      const signResponse = await fetch("/api/admin/scores/upload/sign", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileName: file.name }),
+      });
+      const signBody = await readApiJson<UploadSignResponse>(signResponse);
+
+      if (!signResponse.ok) {
+        throw new Error(signBody.error ?? "Failed to prepare upload.");
+      }
+
+      const supabase = createClient();
+      const { error: storageError } = await supabase.storage
+        .from(signBody.bucket)
+        .uploadToSignedUrl(signBody.path, signBody.token, file, {
+          contentType: file.type || "text/csv",
+        });
+
+      if (storageError) {
+        throw new Error(storageError.message);
+      }
 
       const response = await fetch("/api/admin/scores/upload", {
         method: "POST",
-        body: formData,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dataset,
+          fileName: file.name,
+          storagePath: signBody.path,
+        }),
       });
 
-      const body = (await response.json()) as ScoreUploadResult & {
-        error?: string;
-      };
+      const body = await readApiJson<ScoreUploadResult & { error?: string }>(
+        response,
+      );
 
       if (!response.ok) {
         throw new Error(body.error ?? "Upload failed.");
@@ -126,7 +190,7 @@ export function ScoresUploadModal({
               {file ? file.name : "Drop a CSV file here or browse"}
             </p>
             <p className="mt-1 text-xs text-body-muted">
-              Large files may take a few minutes to process.
+              Large files upload directly to storage, then import into the score tables.
             </p>
             <button
               type="button"
